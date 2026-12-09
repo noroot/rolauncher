@@ -8,10 +8,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject, Sel};
+use objc2::runtime::{AnyObject, Bool, ProtocolObject, Sel};
 use objc2::{define_class, AllocAnyThread, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly, ClassType};
 use objc2_app_kit::{
-    NSApplication, NSBackingStoreType, NSBox, NSBoxType, NSButton, NSColor, NSControl,
+    NSApplication, NSBackingStoreType, NSBezierPath, NSImageResizingMode, NSBox, NSBoxType, NSButton, NSColor, NSControl,
     NSControlTextEditingDelegate, NSFloatingWindowLevel, NSFont, NSFontWeightRegular, NSImage,
     NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSLayoutAttribute, NSLineBreakMode,
     NSPasteboard, NSPasteboardTypeString, NSScrollView, NSStackView, NSTableColumn, NSTableView,
@@ -26,6 +26,8 @@ use objc2_foundation::{
     NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
 };
 
+use objc2_quartz_core::CACornerMask;
+
 use crate::calc;
 use crate::currency::{self, RateStore};
 use crate::index::{self, AppEntry};
@@ -36,6 +38,7 @@ const HEIGHT: f64 = 420.0;
 const HEADER: f64 = 60.0;
 const ROW_HEIGHT: f64 = 64.0;
 const ICON_SIZE: f64 = 48.0;
+const CORNER_RADIUS: f64 = 12.0;
 const LOGO_SIZE: f64 = 44.0;
 /// Left edge of the search pill: logo inset + logo + gap.
 const PILL_X: f64 = 12.0 + LOGO_SIZE + 8.0;
@@ -282,6 +285,8 @@ impl Controller {
         self.refresh();
         window.center();
         window.makeKeyAndOrderFront(None);
+        // Recompute the shadow from the rounded, transparent-cornered content.
+        window.invalidateShadow();
         #[allow(deprecated)]
         NSApplication::sharedApplication(self.mtm()).activateIgnoringOtherApps(true);
         window.makeFirstResponder(Some(self.field()));
@@ -479,11 +484,11 @@ impl Controller {
         background.setMaterial(NSVisualEffectMaterial::Popover);
         background.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
         background.setState(NSVisualEffectState::Active);
-        background.setWantsLayer(true);
-        if let Some(layer) = background.layer() {
-            layer.setCornerRadius(12.0);
-            layer.setMasksToBounds(true);
-        }
+        // A layer corner radius doesn't clip behind-window vibrancy or the window
+        // shadow, leaving square corners visible; a mask image clips both.
+        // It is the only corner rounding: a second clip (e.g. a layer corner
+        // radius) draws a slightly different curve and leaves a visible seam.
+        background.setMaskImage(Some(&rounded_mask(CORNER_RADIUS)));
         window.setContentView(Some(&background));
 
         // Header: magnifying glass, search field, settings and quit buttons.
@@ -491,6 +496,14 @@ impl Controller {
 
         // Lighter header band, with an even lighter rounded pill behind the field.
         let header_bg = filled_box(rect(0.0, HEIGHT - HEADER, WIDTH, HEADER), 0.10, 0.0, mtm);
+        // The band reaches the panel's top corners, which the background mask
+        // doesn't clip for subviews: round its top corners to the same radius.
+        header_bg.setWantsLayer(true);
+        if let Some(layer) = header_bg.layer() {
+            layer.setCornerRadius(CORNER_RADIUS);
+            layer.setMaskedCorners(CACornerMask::LayerMinXMaxYCorner | CACornerMask::LayerMaxXMaxYCorner);
+            layer.setMasksToBounds(true);
+        }
         background.addSubview(&header_bg);
         let pill = filled_box(rect(PILL_X, header_mid - 20.0, WIDTH - PILL_X - 94.0, 40.0), 0.14, 10.0, mtm);
         background.addSubview(&pill);
@@ -832,6 +845,25 @@ fn symbol_view(name: &str, point_size: f64, mtm: MainThreadMarker) -> Retained<N
         unsafe { NSFontWeightRegular },
     )));
     view
+}
+
+/// Stretchable rounded-rectangle mask for the panel background.
+fn rounded_mask(radius: f64) -> Retained<NSImage> {
+    let side = radius * 2.0 + 1.0;
+    // A drawing handler (not a lockFocus bitmap) so the mask renders crisply at
+    // whatever resolution AppKit and the window server ask for.
+    let draw = block2::RcBlock::new(move |bounds: NSRect| {
+        NSColor::blackColor().set();
+        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius).fill();
+        Bool::YES
+    });
+    let image = NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(side, side), false, &draw);
+    image.setCapInsets(NSEdgeInsets { top: radius, left: radius, bottom: radius, right: radius });
+    // objc2-app-kit 0.3 has Stretch and Tile swapped relative to the SDK's
+    // NSImage.h, so its `Tile` is AppKit's stretch mode here. (Passing its
+    // `Stretch` makes AppKit throw "must have a resizing mode of ...Stretch".)
+    image.setResizingMode(NSImageResizingMode::Tile);
+    image
 }
 
 /// The app icon, embedded in the binary so it never depends on the bundle's
