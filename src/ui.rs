@@ -725,11 +725,8 @@ fn build_about_window(controller: &Controller, mtm: MainThreadMarker) -> Retaine
         views.push(image_view.into_super().into_super());
     }
     views.push(view(label("RoLauncher", NSFont::boldSystemFontOfSize(24.0), mtm)));
-    views.push(view(secondary(
-        &format!("Lightweight macOS app launcher. v{}", env!("CARGO_PKG_VERSION")),
-        11.0,
-        mtm,
-    )));
+    views.push(view(secondary(&format!("Version {}", env!("CARGO_PKG_VERSION")), 13.0, mtm)));
+    views.push(view(secondary("Lightweight macOS app launcher.", 11.0, mtm)));
     views.push(view(heading("How to Use", mtm)));
     for (keys, text) in [
         ("⌘ Space", "Open launcher"),
