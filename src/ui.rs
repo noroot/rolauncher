@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
-use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, AllocAnyThread, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly, ClassType};
 use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSBox, NSBoxType, NSButton, NSColor, NSControl,
     NSControlTextEditingDelegate, NSFloatingWindowLevel, NSFont, NSFontWeightRegular, NSImage,
@@ -19,10 +19,10 @@ use objc2_app_kit::{
     NSTextFieldDelegate, NSTextView, NSUserInterfaceLayoutOrientation, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
     NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
-    NSAutoresizingMaskOptions,
+    NSAutoresizingMaskOptions, NSCursor, NSEvent, NSEventType, NSText,
 };
 use objc2_foundation::{
-    ns_string, NSArray, NSEdgeInsets, NSIndexSet, NSInteger, NSNotification, NSObject,
+    ns_string, NSArray, NSData, NSEdgeInsets, NSIndexSet, NSInteger, NSNotification, NSObject,
     NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
 };
 
@@ -68,8 +68,65 @@ define_class!(
         fn can_become_main_window(&self) -> bool {
             true
         }
+
+        /// Single arbiter for the mouse cursor. AppKit's cursor rects are
+        /// disabled for this window (see `Controller::show`), cursor-update events
+        /// are swallowed, and the cursor is re-applied after every event that can
+        /// change what is under the mouse. Nothing else sets it, so it can't
+        /// flicker or get stuck on the field's I-beam.
+        #[unsafe(method(sendEvent:))]
+        fn send_event(&self, event: &NSEvent) {
+            let kind = event.r#type();
+            if kind == NSEventType::CursorUpdate {
+                self.apply_cursor();
+                return;
+            }
+            unsafe { msg_send![super(self), sendEvent: event] }
+            if matches!(
+                kind,
+                NSEventType::MouseMoved
+                    | NSEventType::MouseEntered
+                    | NSEventType::MouseExited
+                    | NSEventType::ScrollWheel
+                    | NSEventType::LeftMouseUp
+                    | NSEventType::LeftMouseDragged
+                    | NSEventType::KeyDown
+            ) {
+                self.apply_cursor();
+            }
+        }
     }
 );
+
+impl SearchWindow {
+    /// Sets the cursor for the view under the mouse: I-beam in the search field,
+    /// hand over buttons and the results list (rows, labels, scroll bar), arrow
+    /// elsewhere in the panel.
+    fn apply_cursor(&self) {
+        let Some(content) = self.contentView() else { return };
+        let point = self.mouseLocationOutsideOfEventStream();
+        // hitTest takes superview coordinates; the borderless window's content
+        // view sits at its origin, so window coordinates are the same.
+        // Outside the panel (the key window still gets mouse moves there) the
+        // cursor belongs to whatever app is under the mouse.
+        let Some(hit) = content.hitTest(point) else { return };
+        let cursor = if hit.isKindOfClass(NSText::class())
+            || hit.downcast_ref::<NSTextField>().is_some_and(|f| f.isEditable())
+        {
+            // The search field and its field editor. Result rows also contain
+            // text fields, but only as non-editable labels.
+            NSCursor::IBeamCursor()
+        } else if hit.isKindOfClass(NSButton::class())
+            || hit.isKindOfClass(NSScrollView::class())
+            || hit.enclosingScrollView().is_some()
+        {
+            NSCursor::pointingHandCursor()
+        } else {
+            NSCursor::arrowCursor()
+        };
+        cursor.set();
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Controller: owns state, acts as text-field / table / window delegate.
@@ -228,6 +285,8 @@ impl Controller {
         #[allow(deprecated)]
         NSApplication::sharedApplication(self.mtm()).activateIgnoringOtherApps(true);
         window.makeFirstResponder(Some(self.field()));
+        window.disableCursorRects();
+        window.apply_cursor();
     }
 
     pub fn hide(&self) {
@@ -412,6 +471,8 @@ impl Controller {
             NSWindowCollectionBehavior::MoveToActiveSpace | NSWindowCollectionBehavior::FullScreenAuxiliary,
         );
         window.setDelegate(Some(ProtocolObject::from_ref(self)));
+        // Mouse moves reach `SearchWindow::sendEvent:`, which sets the cursor.
+        window.setAcceptsMouseMovedEvents(true);
 
         // Translucent rounded background.
         let background = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame);
@@ -435,7 +496,7 @@ impl Controller {
         background.addSubview(&pill);
 
         // App logo, left of the magnifying glass.
-        if let Some(icon) = NSApplication::sharedApplication(mtm).applicationIconImage() {
+        if let Some(icon) = app_icon() {
             let logo = NSImageView::imageViewWithImage(&icon, mtm);
             logo.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
             logo.setFrame(rect(12.0, header_mid - LOGO_SIZE / 2.0, LOGO_SIZE, LOGO_SIZE));
@@ -501,10 +562,13 @@ impl Controller {
             table.setAction(Some(sel!(rowClicked:)));
         }
         scroll.setDocumentView(Some(&table));
+        // The clip view resets the cursor to this after scrolling; keep it in
+        // line with `SearchWindow::apply_cursor`.
+        scroll.setDocumentCursor(Some(&NSCursor::pointingHandCursor()));
         background.addSubview(&scroll);
 
-        let _ = self.ivars().window.set(window);
         let _ = self.ivars().field.set(field);
+        let _ = self.ivars().window.set(window);
         let _ = self.ivars().table.set(table);
     }
 
@@ -641,7 +705,7 @@ fn build_about_window(controller: &Controller, mtm: MainThreadMarker) -> Retaine
 
     let mut views: Vec<Retained<NSView>> = Vec::new();
 
-    if let Some(icon) = NSApplication::sharedApplication(mtm).applicationIconImage() {
+    if let Some(icon) = app_icon() {
         let image_view = NSImageView::imageViewWithImage(&icon, mtm);
         image_view.widthAnchor().constraintEqualToConstant(64.0).setActive(true);
         image_view.heightAnchor().constraintEqualToConstant(64.0).setActive(true);
@@ -768,6 +832,15 @@ fn symbol_view(name: &str, point_size: f64, mtm: MainThreadMarker) -> Retained<N
         unsafe { NSFontWeightRegular },
     )));
     view
+}
+
+/// The app icon, embedded in the binary so it never depends on the bundle's
+/// Launch Services registration (which can briefly yield a generic folder icon
+/// right after reinstalling).
+fn app_icon() -> Option<Retained<NSImage>> {
+    static ICNS: &[u8] = include_bytes!("../resources/AppIcon.icns");
+    let data = NSData::with_bytes(ICNS);
+    NSImage::initWithData(NSImage::alloc(), &data)
 }
 
 fn icon_button(symbol: &str, tooltip: &str, mtm: MainThreadMarker) -> Retained<NSButton> {
