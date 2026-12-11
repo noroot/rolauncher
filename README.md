@@ -17,6 +17,25 @@ Uses AppKit directly via [`objc2`](https://github.com/madsmtm/objc2); no webview
 
 ## Install
 
+### Download
+
+Get `RoLauncher-<version>-macos.zip` from
+[Releases](https://github.com/noroot/rolauncher/releases), unzip it and move
+`RoLauncher.app` to `/Applications`. It runs on Apple Silicon and Intel Macs, macOS 11+.
+
+The app isn't notarized by Apple, so the first launch is blocked ("can't be opened" or
+"damaged"). Either clear the download quarantine once:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/RoLauncher.app
+```
+
+or try to open it, then allow it in System Settings → Privacy & Security → **Open Anyway**.
+You can check the download against the `.sha256` file from the release:
+`shasum -a 256 -c RoLauncher-<version>-macos.zip.sha256`.
+
+### From source
+
 ```sh
 ./install.sh               # build, copy to /Applications/RoLauncher.app, launch
 ./install.sh --no-launch   # build and install only
@@ -35,6 +54,16 @@ open target/release/RoLauncher.app
 cargo test                       # calculator + search unit tests
 cargo run -- --show              # dev run, opens the panel immediately
 ```
+
+### Release
+
+```sh
+./release.sh   # tests, universal (arm64 + x86_64) build, dist/RoLauncher-<version>-macos.zip + .sha256
+```
+
+Bump `version` in `Cargo.toml` first (it feeds `Info.plist` and the About window); the script
+prints the `git tag` and `gh release create` commands to publish. Building the Intel half
+needs `rustup target add x86_64-apple-darwin`.
 
 ### Screenshots
 
